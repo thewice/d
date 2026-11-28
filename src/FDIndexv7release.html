@@ -1814,6 +1814,10 @@ cbr.tabbtn_setting.addEventListener("click", (event) => {
     cbr.tabbtn_switchselection(event);
 });
 cbr.in.addEventListener("click", (event) => {
+    if (cbr.udt.isIOSThirdPartyBrowser() && cbr.udt._iosBatchDownload.getWaitingTasks().length > 0 && !cbr.udt.isUploading()) {
+        cbr.udt._iosBatchDownload.showPanel();
+        return;
+    }
     for (const ti of cbr.udt.getAllTask(cbr.udt.itypes.upload | cbr.udt.itypes.download)) {
         if (ti.udti_attr.istatus === cbr.udt.istatus.waiting || ti.udti_attr.istatus === cbr.udt.istatus.processing || ti.udti_attr.istatus === cbr.udt.istatus.finalizing || ti.udti_attr.istatus === cbr.udt.istatus.failed) {
             if (ti.udti_attr.itype === cbr.udt.itypes.upload) {
@@ -1952,6 +1956,363 @@ cbr.udt.addTask = function () {
     });
     return ti;
 }
+cbr.udt.isIOSThirdPartyBrowser = function () {
+    return (typeof window.__firefox__ !== "undefined") || /\b(FxiOS|CriOS|EdgiOS|OPiOS)\b/i.test(navigator.userAgent);
+};
+cbr.udt._iosBatchDownload = (function () {
+    let overlay = null;
+    let titleEl = null;
+    let nextBtn = null;
+    let listEl = null;
+    let clearBtn = null;
+    let batchTasks = [];
+    let activeTask = null;
+    let userMinimized = false;
+    let isBusy = false;
+    let busyTimer = null;
+    let syncTimer = null;
+
+    function getWaitingTasks() {
+        return cbr.udt.getAllTask(cbr.udt.itypes.download).filter(function (ti) {
+            return ti.udti_attr.istatus === cbr.udt.istatus.waiting;
+        });
+    }
+
+    function getShortName(ti) {
+        const raw = (ti && ti.udti_attr && ti.udti_attr.name) ? String(ti.udti_attr.name) : "未命名文件";
+        const parts = raw.split("/");
+        return parts[parts.length - 1] || raw;
+    }
+
+    function shortLabel(ti, maxLen) {
+        const name = getShortName(ti);
+        return name.length > maxLen ? name.slice(0, maxLen - 3) + "..." : name;
+    }
+
+    function pruneAndSyncTasks() {
+        batchTasks = batchTasks.filter(function (t) {
+            return t && t.isConnected !== false;
+        });
+        const allDl = cbr.udt.getAllTask(cbr.udt.itypes.download);
+        for (const ti of allDl) {
+            const st = ti.udti_attr.istatus;
+            if ((st === cbr.udt.istatus.waiting || st === cbr.udt.istatus.processing || st === cbr.udt.istatus.finalizing) && batchTasks.indexOf(ti) === -1) {
+                batchTasks.push(ti);
+            }
+        }
+    }
+
+    function registerTask(ti) {
+        pruneAndSyncTasks();
+        if (ti && batchTasks.indexOf(ti) === -1) {
+            batchTasks.push(ti);
+        }
+    }
+
+    function isPanelOpen() {
+        return !!(overlay && overlay.style.display === "flex");
+    }
+
+    function triggerNativeLink(ti) {
+        const a = document.createElement("a");
+        a.href = ti.udti_attr.gturl.toString();
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+    }
+
+    function minimizePanel() {
+        userMinimized = getWaitingTasks().length > 0;
+        if (overlay) {
+            overlay.style.display = "none";
+        }
+        if (getWaitingTasks().length === 0 && !isBusy) {
+            batchTasks = [];
+        }
+    }
+
+    function closePanel() {
+        userMinimized = false;
+        if (overlay) {
+            overlay.style.display = "none";
+        }
+        if (getWaitingTasks().length === 0 && !isBusy) {
+            batchTasks = [];
+        }
+    }
+
+    function ensurePanel() {
+        if (overlay && overlay.isConnected !== false) {
+            return overlay;
+        }
+        overlay = document.createElement("div");
+        overlay.id = "ios-batch-download-overlay";
+        overlay.style.cssText = "position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.45);display:none;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;touch-action:manipulation;";
+        overlay.addEventListener("click", function (e) {
+            if (e.target === overlay) {
+                minimizePanel();
+            }
+        });
+
+        const card = document.createElement("div");
+        card.style.cssText = "width:100%;max-width:420px;max-height:76vh;background:#ffffff;color:#222222;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,0.32);display:flex;flex-direction:column;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,sans-serif;";
+        card.addEventListener("click", function (e) {
+            e.stopPropagation();
+        });
+
+        const header = document.createElement("div");
+        header.style.cssText = "padding:14px 16px 10px;border-bottom:1px solid #eeeeee;";
+
+        titleEl = document.createElement("div");
+        titleEl.id = "ios-batch-download-title";
+        titleEl.style.cssText = "font-size:15px;font-weight:600;color:#111111;margin-bottom:4px;";
+        header.appendChild(titleEl);
+
+        const hintEl = document.createElement("div");
+        hintEl.style.cssText = "font-size:12px;color:#666666;line-height:1.4;";
+        hintEl.textContent = "受 iOS 浏览器限制，每次仅能弹出一个系统下载框。完成当前保存弹窗后，请点击下方按钮继续下载下一个文件。";
+        header.appendChild(hintEl);
+
+        const actionWrap = document.createElement("div");
+        actionWrap.style.cssText = "padding:10px 16px;border-bottom:1px solid #eeeeee;background:#f8faff;";
+
+        nextBtn = document.createElement("button");
+        nextBtn.id = "ios-batch-download-next";
+        nextBtn.type = "button";
+        nextBtn.style.cssText = "width:100%;padding:11px 12px;border:none;border-radius:8px;background:#1976D2;color:#ffffff;font-size:14px;font-weight:600;cursor:pointer;line-height:1.3;word-break:break-all;";
+        nextBtn.addEventListener("click", function () {
+            if (isBusy) return;
+            const waiting = getWaitingTasks();
+            if (waiting.length > 0) {
+                cbr.udt.core_download(waiting[0]);
+            } else {
+                closePanel();
+            }
+        });
+        actionWrap.appendChild(nextBtn);
+
+        listEl = document.createElement("div");
+        listEl.id = "ios-batch-download-list";
+        listEl.style.cssText = "flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:6px 16px;min-height:60px;max-height:42vh;";
+
+        const footer = document.createElement("div");
+        footer.style.cssText = "padding:10px 16px;border-top:1px solid #eeeeee;display:flex;justify-content:flex-end;gap:10px;background:#fafafa;";
+
+        clearBtn = document.createElement("button");
+        clearBtn.id = "ios-batch-download-clear";
+        clearBtn.type = "button";
+        clearBtn.textContent = "取消剩余";
+        clearBtn.style.cssText = "padding:7px 14px;border:1px solid #e57373;border-radius:6px;background:#ffffff;color:#d32f2f;font-size:13px;cursor:pointer;";
+        clearBtn.addEventListener("click", function () {
+            const waiting = getWaitingTasks();
+            for (const ti of waiting) {
+                const li = ti.closest("li");
+                if (li) li.remove();
+                const idx = batchTasks.indexOf(ti);
+                if (idx !== -1) batchTasks.splice(idx, 1);
+            }
+            cbr.upnumber();
+            closePanel();
+        });
+
+        const hideBtn = document.createElement("button");
+        hideBtn.id = "ios-batch-download-hide";
+        hideBtn.type = "button";
+        hideBtn.textContent = "收起";
+        hideBtn.style.cssText = "padding:7px 14px;border:1px solid #cccccc;border-radius:6px;background:#ffffff;color:#333333;font-size:13px;cursor:pointer;";
+        hideBtn.addEventListener("click", function () {
+            minimizePanel();
+        });
+
+        footer.appendChild(clearBtn);
+        footer.appendChild(hideBtn);
+
+        card.appendChild(header);
+        card.appendChild(actionWrap);
+        card.appendChild(listEl);
+        card.appendChild(footer);
+        overlay.appendChild(card);
+        document.body.appendChild(overlay);
+        return overlay;
+    }
+
+    function renderPanel() {
+        ensurePanel();
+        pruneAndSyncTasks();
+        const tasks = batchTasks.slice();
+        const totalCount = tasks.length;
+        const waiting = tasks.filter(function (ti) {
+            return ti.udti_attr.istatus === cbr.udt.istatus.waiting;
+        });
+        const finishedCount = tasks.filter(function (ti) {
+            return ti.udti_attr.istatus === cbr.udt.istatus.finished;
+        }).length;
+
+        if (totalCount === 0) {
+            titleEl.textContent = "批量下载队列";
+        } else if (isBusy) {
+            const activeShort = activeTask ? shortLabel(activeTask, 20) : "";
+            if (waiting.length > 0) {
+                titleEl.textContent = "批量下载（已发起 " + finishedCount + "/" + totalCount + "，剩余 " + waiting.length + " 个）";
+            } else {
+                titleEl.textContent = "批量下载（正在唤起：" + activeShort + "）";
+            }
+        } else if (waiting.length > 0) {
+            titleEl.textContent = "批量下载（已发起 " + finishedCount + "/" + totalCount + "，剩余 " + waiting.length + " 个）";
+        } else {
+            titleEl.textContent = "批量下载（已完成 " + finishedCount + "/" + totalCount + "）";
+        }
+
+        if (isBusy) {
+            const activeShortBtn = activeTask ? shortLabel(activeTask, 20) : "";
+            nextBtn.disabled = true;
+            nextBtn.style.background = "#90caf9";
+            nextBtn.style.cursor = "not-allowed";
+            nextBtn.textContent = "正在唤起下载弹窗：" + activeShortBtn;
+        } else if (waiting.length > 0) {
+            const nextIdx = Math.min(totalCount, finishedCount + 1);
+            nextBtn.disabled = false;
+            nextBtn.style.background = "#1976D2";
+            nextBtn.style.cursor = "pointer";
+            nextBtn.textContent = (finishedCount === 0 ? "开始下载 (" : "下载下一个 (") + nextIdx + "/" + totalCount + ")：" + shortLabel(waiting[0], 26);
+        } else {
+            nextBtn.disabled = false;
+            nextBtn.style.background = "#2e7d32";
+            nextBtn.style.cursor = "pointer";
+            nextBtn.textContent = "全部已发起，点此关闭";
+        }
+
+        clearBtn.style.display = waiting.length > 0 ? "inline-block" : "none";
+
+        listEl.textContent = "";
+        for (const ti of tasks) {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid #f0f0f0;font-size:13px;";
+
+            const st = ti.udti_attr.istatus;
+            const badge = document.createElement("span");
+            badge.style.cssText = "flex-shrink:0;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:600;";
+            if (st === cbr.udt.istatus.finished) {
+                badge.textContent = "已发起";
+                badge.style.background = "#e8f5e9";
+                badge.style.color = "#2e7d32";
+            } else if (st === cbr.udt.istatus.processing || st === cbr.udt.istatus.finalizing) {
+                badge.textContent = "唤起中";
+                badge.style.background = "#e3f2fd";
+                badge.style.color = "#1565c0";
+            } else if (st === cbr.udt.istatus.failed) {
+                badge.textContent = "失败";
+                badge.style.background = "#ffebee";
+                badge.style.color = "#c62828";
+            } else {
+                badge.textContent = "待下载";
+                badge.style.background = "#fff8e1";
+                badge.style.color = "#f57f17";
+            }
+
+            const nameSpan = document.createElement("span");
+            nameSpan.style.cssText = "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#222222;";
+            nameSpan.textContent = getShortName(ti);
+
+            const itemBtn = document.createElement("button");
+            itemBtn.type = "button";
+            itemBtn.style.cssText = "flex-shrink:0;padding:4px 10px;border:1px solid #1976D2;border-radius:5px;background:#ffffff;color:#1976D2;font-size:12px;cursor:pointer;";
+            if (st === cbr.udt.istatus.processing || st === cbr.udt.istatus.finalizing) {
+                itemBtn.textContent = "唤起中";
+                itemBtn.disabled = true;
+                itemBtn.style.borderColor = "#cccccc";
+                itemBtn.style.color = "#999999";
+                itemBtn.style.cursor = "not-allowed";
+            } else {
+                itemBtn.textContent = (st === cbr.udt.istatus.finished || st === cbr.udt.istatus.failed) ? "重下" : "下载";
+                if (isBusy) {
+                    itemBtn.disabled = true;
+                    itemBtn.style.borderColor = "#cccccc";
+                    itemBtn.style.color = "#999999";
+                    itemBtn.style.cursor = "not-allowed";
+                }
+                itemBtn.addEventListener("click", function () {
+                    if (isBusy) return;
+                    cbr.udt.core_download(ti);
+                });
+            }
+
+            row.appendChild(badge);
+            row.appendChild(nameSpan);
+            row.appendChild(itemBtn);
+            listEl.appendChild(row);
+        }
+    }
+
+    function showPanel() {
+        userMinimized = false;
+        ensurePanel();
+        renderPanel();
+        overlay.style.display = "flex";
+    }
+
+    function enqueueTask(ti) {
+        registerTask(ti);
+        userMinimized = false;
+        if (syncTimer) {
+            clearTimeout(syncTimer);
+        }
+        syncTimer = setTimeout(function () {
+            syncTimer = null;
+            pruneAndSyncTasks();
+            const waiting = getWaitingTasks();
+            if (!isBusy && !isPanelOpen() && !cbr.udt.isDownloading() && waiting.length === 1 && batchTasks.length === 1) {
+                cbr.udt.core_download(waiting[0]);
+                return;
+            }
+            if (waiting.length > 0 || isPanelOpen()) {
+                showPanel();
+            }
+        }, 0);
+    }
+
+    function startTask(ti) {
+        registerTask(ti);
+        activeTask = ti;
+        isBusy = true;
+        if (busyTimer) {
+            clearTimeout(busyTimer);
+            busyTimer = null;
+        }
+        triggerNativeLink(ti);
+        if (isPanelOpen()) {
+            renderPanel();
+        }
+        busyTimer = setTimeout(function () {
+            busyTimer = null;
+            isBusy = false;
+            activeTask = null;
+            ti.udti_attr.progress = 100;
+            ti.udti_attr.istatus = cbr.udt.istatus.finished;
+            cbr.udt.upItem(ti);
+            if (isPanelOpen()) {
+                renderPanel();
+            } else if (!userMinimized && getWaitingTasks().length > 0) {
+                showPanel();
+            } else if (getWaitingTasks().length === 0 && !isBusy) {
+                batchTasks = [];
+            }
+        }, 900);
+    }
+
+    return {
+        getWaitingTasks: getWaitingTasks,
+        registerTask: registerTask,
+        enqueueTask: enqueueTask,
+        isPanelOpen: isPanelOpen,
+        showPanel: showPanel,
+        minimizePanel: minimizePanel,
+        closePanel: closePanel,
+        startTask: startTask,
+        isBusy: function () { return isBusy; }
+    };
+})();
 cbr.udt.startOtherTask = function (itype = 0) {
     for (const ti of cbr.udt.getAllTask(itype)) {
         if (ti.udti_attr.itype === cbr.udt.itypes.upload) {
@@ -1961,6 +2322,9 @@ cbr.udt.startOtherTask = function (itype = 0) {
             }
         } else if (ti.udti_attr.itype === cbr.udt.itypes.download) {
             if (ti.udti_attr.istatus === cbr.udt.istatus.waiting) {
+                if (cbr.udt.isIOSThirdPartyBrowser()) {
+                    return null;
+                }
                 cbr.udt.core_download(ti)
                 return ti;
             }
@@ -2019,6 +2383,14 @@ cbr.udt.addUploadTask = function (pturl, file, name) {
 cbr.udt.addDownloadTask = function (gturl, item_attr, name) {
     for (const ti of cbr.udt.getAllTask(cbr.udt.itypes.download)) {
         if (ti.udti_attr.gturl.pathname === gturl.pathname) {
+            if (ti.udti_attr.istatus === cbr.udt.istatus.finished || ti.udti_attr.istatus === cbr.udt.istatus.failed) {
+                const li = ti.closest("li");
+                if (li) li.remove();
+                break;
+            }
+            if (cbr.udt.isIOSThirdPartyBrowser() && ti.udti_attr.istatus === cbr.udt.istatus.waiting) {
+                cbr.udt._iosBatchDownload.showPanel();
+            }
             return;
         }
     }
@@ -2037,7 +2409,9 @@ cbr.udt.addDownloadTask = function (gturl, item_attr, name) {
         ui_progress: ti.querySelector(".dl-cbr-ti-progress"),
     }
     cbr.udt.upItem(ti);
-    if (!cbr.udt.isDownloading()) { // 开始下载
+    if (cbr.udt.isIOSThirdPartyBrowser()) {
+        cbr.udt._iosBatchDownload.enqueueTask(ti);
+    } else if (!cbr.udt.isDownloading()) { // 开始下载
         cbr.udt.core_download(ti)
     }
     if (cbr.tabbtn_getcurrent() === cbr.tabbtn_task_download) {
@@ -2391,19 +2765,8 @@ cbr.udt.core_download = async function (ti,) {
     // };
     // xhr.send();
 
-    const isIOSThirdPartyBrowser = (typeof window.__firefox__ !== "undefined") || /\b(FxiOS|CriOS|EdgiOS|OPiOS)\b/i.test(navigator.userAgent);
-    if (isIOSThirdPartyBrowser) {
-        const a = document.createElement("a");
-        a.href = ti.udti_attr.gturl.toString();
-        a.style.display = "none";
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => {
-            ti.udti_attr.progress = 100;
-            ti.udti_attr.istatus = cbr.udt.istatus.finished;
-            cbr.udt.upItem(ti);
-        }, 1200);
+    if (cbr.udt.isIOSThirdPartyBrowser()) {
+        cbr.udt._iosBatchDownload.startTask(ti);
         return;
     }
 
